@@ -22,6 +22,13 @@ whenToUse: Windows 上 DSH 没有 bash 工具、或只有 5.1 版 PowerShell；�
 
 读四段：`phase A: detect`（真实 bash/pwsh 与版本）、`upstream`（上游最新）、`plan`（用现有还是装、PATH 怎么变）、`UPGRADE-OFFER`（有新版才出现）。不下载、不写盘。
 
+验真 + 选中项（`where bash` 不算证据）：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-bash.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-bash.ps1 -Accept      # 首次记录 sha256 基线
+
+退出码 `0` 全过、`1` 有不过项。按 DSH 的规则解析（cwd → PATH 顺序取第一个存在的 `bash.com`/`bash.exe`），再验白名单、`MZ`、sha256、就地可运行、行为指纹、进程来路、影子文件；命中 `System32`/`WindowsApps` 就是被 WSL 的 shim 截走。
+
 ## 3. 决策
 
 | 机器现状 | 脚本行为 |
@@ -43,10 +50,11 @@ whenToUse: Windows 上 DSH 没有 bash 工具、或只有 5.1 版 PowerShell；�
 
 ## 5. PATH
 
-- 执行器写死 `bash -c`，没有 bash 路径配置项 → PATH 顺序是唯一手段
-- 脚本把选中目录放到用户 PATH 最前；改动只对新进程生效 → 重启 DSH
-- 装了 WSL 时 `C:\Windows\System32\bash.exe` 永远压过用户 PATH → 用 `-Launcher` 生成 `launch-dsh.cmd` 启动 DSH
-- 验证：`bash -c 'echo $BASH_VERSION; uname -s'`
+- 解析规则：每次调 `bash` 先看命令的工作目录（cwd），再按 PATH 顺序取第一个存在的 `bash.com`/`bash.exe`。执行器没有 bash 路径配置（DSH 只给 pwsh 留了 `pwshPath`）
+- 进程 PATH = 机器 PATH + 用户 PATH，用户段永远拼在后面 → **写用户 PATH 压不过 `C:\Windows\System32`**
+- 能改变顺序的只有三处：cwd（立刻生效，只对该目录）、启动时前置（`-Launcher`，只对该进程）、机器 PATH（需管理员，全局）
+- 脚本仍写用户 PATH：在没有更早 bash 的机器上够用；遇到 WSL 遗留 shim 会失效，此时按 §2 的 `check-bash.ps1` 判定，不要报"已修好"
+- `-Launcher` 只对用它启动的 DSH 生效；双击原图标无效，要覆盖就把快捷方式指向它
 
 ## 6. profile 补丁
 
@@ -93,7 +101,8 @@ whenToUse: Windows 上 DSH 没有 bash 工具、或只有 5.1 版 PowerShell；�
 | 安装脚本卡住不返回 | 已修：Node 兜底下载器原无超时；现每源有硬上限 + `-DownloadBudgetSec` 总预算 |
 | `-Root` 下留着 `.part` / `node-download.cjs` | 下次任意一次运行（含空跑）在清理段删除 |
 | `phase A` 报旧 bash / 同版本被重装 / 清理要删在用的版本 | 已修：探测先看 `-Root` 下本脚本装的版本，清理按版本目录比对 |
-| bash 报 WSL 的路径 / 权限错 | 命中的是 `System32\bash.exe` → `-Launcher`，或改机器级 PATH（需管理员） |
+| bash 报 WSL 的路径 / 权限错 | 命中 `System32\bash.exe`；用户 PATH 无效（永远排在系统段后）。按 §2 验真后：`-Launcher`（该进程）／快捷方式指向它（覆盖双击）／机器 PATH（需管理员） |
+| 复制出来的 bash.exe 报 `cannot locate niu.exe` 或 `..\usr\bin not found` | 两个 bash 都是目录绑定，单独复制无效：连整个目录一起用；niubash 也可用 `NIU_SHELL` 指向 `niu.exe` |
 | `NtCreateDirectoryObject ... 0xC0000022` | 从 powershell.exe / cmd 调，并清 `MSYSTEM` / `MSYS` / `MSYS2_PATH_TYPE` |
 | 受限档下 bash 起不来 | MSYS 系 bash 的固有上限 → `-BashSource sandbox`，或临时切 danger-full-access |
 | 下载卡住或 403 | 已自动测速换源；仍失败用 `-Mirror <前缀>` |
@@ -151,6 +160,16 @@ whenToUse: Windows 上 DSH 没有 bash 工具、或只有 5.1 版 PowerShell；�
 | `-DshExe` | 自动探测 | 覆盖 DSH 可执行文件路径 |
 | `-KeepPrevs` | 2 | 保留最近几份旧快照 |
 
+### check-bash.ps1
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `-Cwd` | 当前目录 | 模拟的 bash 工作目录 |
+| `-Root` | `%LOCALAPPDATA%\dsh-tools` | 白名单根（`niubash-*` 必须在其下） |
+| `-StateDir` | `%LOCALAPPDATA%\dsh-windows-shell` | `bash-baseline.json` 所在 |
+| `-Accept` | 关 | 写入/刷新 sha256 基线 |
+| `-Json` | 关 | 输出 JSON（cwd / resolved / checks / ok） |
+
 ## 11. 文件清单
 
 | 文件 | 作用 |
@@ -159,6 +178,7 @@ whenToUse: Windows 上 DSH 没有 bash 工具、或只有 5.1 版 PowerShell；�
 | `scripts/setup-tools.ps1` | 探测 → 决定装不装 → 测速选源 → 下载（sha256）→ 解压 → 验签 → 前置 PATH → 清理 → 升级提议 |
 | `scripts/restore.ps1` | 快照 / dry-run / 逐字节还原 / 还原 PATH / 卸载 / 重启 |
 | `scripts/restart-dsh.ps1` / `.cmd` | 重启 DSH 让新 PATH 生效 |
+| `scripts/check-bash.ps1` | 按 DSH 规则解析 + 七项自检（白名单 / MZ / sha256 基线 / 就地可运行 / 行为指纹 / 进程来路 / 影子） |
 
 ## 12. 执行时容易踩的
 
