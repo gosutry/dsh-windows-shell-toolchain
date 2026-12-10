@@ -27,7 +27,9 @@ jobs:
         run: |
           Write-Host ("parent  PSVersion=" + $PSVersionTable.PSVersion.ToString() + " PSEdition=" + $PSVersionTable.PSEdition)
           Write-Host ("parent  exe=" + (Get-Command powershell).Source)
-          $child = & powershell -NoProfile -ExecutionPolicy Bypass -Command '$PSVersionTable.PSVersion.ToString() + " " + $PSVersionTable.PSEdition'
+          $probe = Join-Path $env:RUNNER_TEMP 'psver.ps1'
+          Set-Content -LiteralPath $probe -Value 'Write-Host ($PSVersionTable.PSVersion.ToString() + " " + $PSVersionTable.PSEdition)' -Encoding ASCII
+          $child = & powershell -NoProfile -ExecutionPolicy Bypass -File $probe
           Write-Host ("child   PSVersion+PSEdition=" + ($child -join ' '))
           $pwshV = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
           Write-Host ("pwsh    PSVersion=" + ($pwshV -join ' '))
@@ -237,8 +239,7 @@ jobs:
           Write-Host ("stall server pid=" + $p.Id + " alive=" + (-not $p.HasExited))
           $fast = & curl.exe -s -o NUL -r 0-262143 --max-time 10 -w '%{size_download} bytes in %{time_total}s' 'http://127.0.0.1:8123/probe'
           Write-Host ("speed-probe request  = " + ($fast -join ' '))
-          $slow = & curl.exe -s -o NUL --max-time 8 -w '%{size_download}' 'http://127.0.0.1:8123/download'
-          Write-Host ("real-download request, bytes before curl gave up = " + ($slow -join ' '))
+          Write-Host 'the stall path is exercised by the installer run in the next step'
           exit 0
 
       - name: 2) installer against it with a 30s budget, every line timestamped
