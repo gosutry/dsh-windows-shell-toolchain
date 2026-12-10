@@ -15,8 +15,38 @@ on:
 
 permissions:
   contents: read
-
 jobs:
+
+  ps51-fidelity:
+    name: powershell 5.1 fidelity
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    steps:
+      - name: 1) which interpreter each layer uses
+        shell: powershell
+        run: |
+          Write-Host ("parent  PSVersion=" + $PSVersionTable.PSVersion.ToString() + " PSEdition=" + $PSVersionTable.PSEdition)
+          Write-Host ("parent  exe=" + (Get-Command powershell).Source)
+          $child = & powershell -NoProfile -ExecutionPolicy Bypass -Command '$PSVersionTable.PSVersion.ToString() + " " + $PSVersionTable.PSEdition'
+          Write-Host ("child   PSVersion+PSEdition=" + ($child -join ' '))
+          $pwshV = & pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2>$null
+          Write-Host ("pwsh    PSVersion=" + ($pwshV -join ' '))
+          Write-Host ("PROBE-PS parent_is_51=(" + ($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1) + ") child_is_51=(" + (($child -join ' ') -like '5.1*') + ")")
+          exit 0
+
+      - name: 2) the exact invocation line the issue used
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'psfid'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome-psfid'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $home_ 'profiles\acp') | Out-Null
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -ResolveOnly -SkipPs7 -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          $lines = @($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } })
+          Write-Host ("PROBE-PS2 exit=" + $code + " resolve_only_ok=" + (($lines -join [char]10) -match 'resolve-only: nothing downloaded'))
+          exit 0
+
   issue6-offline:
     name: issue6 offline deadlock
     runs-on: windows-2025-vs2026
@@ -160,7 +190,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 1) local mirror that sends 13209 bytes and then stalls
+      - name: 1) local mirror - fast on the speed probe, stalls mid-file on the real transfer
         shell: powershell
         run: |
           $srv = Join-Path $env:RUNNER_TEMP 'stall.ps1'
@@ -168,47 +198,75 @@ jobs:
           $port = [int]$args[0]
           $tcp = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
           $tcp.Start()
+          $nl = [char]13 + [char]10
           while ($true) {
             $c = $tcp.AcceptTcpClient()
             $s = $c.GetStream()
-            $buf = New-Object byte[] 4096
-            try { $null = $s.Read($buf, 0, $buf.Length) } catch { }
-            $head = "HTTP/1.1 200 OK" + [char]13 + [char]10 + "Content-Length: 110000000" + [char]13 + [char]10 + "Content-Type: application/octet-stream" + [char]13 + [char]10 + [char]13 + [char]10
-            $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
-            $s.Write($hb, 0, $hb.Length)
-            $body = New-Object byte[] 13209
-            $s.Write($body, 0, $body.Length)
-            $s.Flush()
-            Start-Sleep -Seconds 1200
+            $buf = New-Object byte[] 8192
+            $sb = New-Object System.Text.StringBuilder
+            while ($true) {
+              $n = $s.Read($buf, 0, $buf.Length)
+              if ($n -le 0) { break }
+              [void]$sb.Append([System.Text.Encoding]::ASCII.GetString($buf, 0, $n))
+              if ($sb.ToString().Contains($nl + $nl)) { break }
+            }
+            $req = $sb.ToString()
+            if ($req -match '(?i)range:') {
+              $head = 'HTTP/1.1 200 OK' + $nl + 'Content-Length: 262144' + $nl + $nl
+              $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+              $s.Write($hb, 0, $hb.Length)
+              $fast = New-Object byte[] 262144
+              $s.Write($fast, 0, $fast.Length)
+              $s.Flush()
+              Start-Sleep -Milliseconds 200
+              $c.Close()
+            } else {
+              $head = 'HTTP/1.1 200 OK' + $nl + 'Content-Length: 110000000' + $nl + $nl
+              $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+              $s.Write($hb, 0, $hb.Length)
+              $body = New-Object byte[] 13209
+              $s.Write($body, 0, $body.Length)
+              $s.Flush()
+              Start-Sleep -Seconds 1200
+            }
           }
           '@
           Set-Content -LiteralPath $srv -Value $script -Encoding ASCII
           $p = Start-Process powershell -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$srv,'8123') -PassThru
           Start-Sleep -Seconds 3
           Write-Host ("stall server pid=" + $p.Id + " alive=" + (-not $p.HasExited))
-          $probe = & curl.exe -s -o NUL --max-time 5 -w '%{size_download}' 'http://127.0.0.1:8123/x'
-          Write-Host ("stall server probe bytes=" + $probe)
+          $fast = & curl.exe -s -o NUL -r 0-262143 --max-time 10 -w '%{size_download} bytes in %{time_total}s' 'http://127.0.0.1:8123/probe'
+          Write-Host ("speed-probe request  = " + ($fast -join ' '))
+          $slow = & curl.exe -s -o NUL --max-time 8 -w '%{size_download}' 'http://127.0.0.1:8123/download'
+          Write-Host ("real-download request, bytes before curl gave up = " + ($slow -join ' '))
           exit 0
 
-      - name: 2) run the installer against it with a 30s budget
+      - name: 2) installer against it with a 30s budget, every line timestamped
         shell: powershell
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'dl-a'
           $home_ = Join-Path $env:RUNNER_TEMP 'dshhome9'
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $home_ 'profiles\acp') | Out-Null
-          $root0 = $root
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -BashSource sandbox -SkipPs7 -Root $root -DshHome $home_ -NoAutoMirror -Mirror 'http://127.0.0.1:8123/' -DownloadBudgetSec 30 2>&1
-          $sw.Stop()
+          $prev = 0.0
+          $maxGap = 0.0
+          $n = 0
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -BashSource sandbox -SkipPs7 -Root $root -DshHome $home_ -NoAutoMirror -Mirror 'http://127.0.0.1:8123/' -DownloadBudgetSec 30 2>&1 |
+            ForEach-Object {
+              $now = $sw.Elapsed.TotalSeconds
+              $gap = $now - $prev
+              if ($gap -gt $maxGap) { $maxGap = $gap }
+              $prev = $now
+              $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { 'ERR: ' + $_.Exception.Message } else { [string]$_ }
+              Write-Host ('[' + [int]$now + 's] ' + $line)
+              $n++
+            }
           $code = $LASTEXITCODE
-          $lines = @($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { 'ERR: ' + $_.Exception.Message } else { [string]$_ } })
-          Write-Host '--- output ---'
-          foreach ($l in $lines) { Write-Host $l }
-          Write-Host ("PROBE-G exit=" + $code + " elapsed_sec=" + [int]$sw.Elapsed.TotalSeconds + " output_lines=" + $lines.Count)
-          Write-Host ("PROBE-G budget_message=" + (($lines -join [char]10) -match 'download budget of 30s exhausted'))
+          $sw.Stop()
+          Write-Host ("PROBE-G exit=" + $code + " elapsed_sec=" + [int]$sw.Elapsed.TotalSeconds + " lines=" + $n + " max_silence_sec=" + [int]$maxGap)
           Write-Host '--- what is left in -Root ---'
-          $left = @(Get-ChildItem -LiteralPath $root0 -Force -ErrorAction SilentlyContinue)
+          $left = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)
           if ($left.Count -eq 0) { Write-Host 'nothing' }
           foreach ($f in $left) { Write-Host ('  ' + $f.Name + ' ' + $f.Length + ' bytes') }
           Write-Host ("PROBE-G part_files_left=" + (@($left | Where-Object { $_.Name -like '*.part' })).Count)
