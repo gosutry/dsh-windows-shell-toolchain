@@ -22,6 +22,8 @@ jobs:
     runs-on: windows-2025-vs2026
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+
       - name: 1) which interpreter each layer uses
         shell: powershell
         run: |
@@ -214,23 +216,29 @@ jobs:
             }
             $req = $sb.ToString()
             if ($req -match '(?i)range:') {
-              $head = 'HTTP/1.1 200 OK' + $nl + 'Content-Length: 262144' + $nl + $nl
-              $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
-              $s.Write($hb, 0, $hb.Length)
-              $fast = New-Object byte[] 262144
-              $s.Write($fast, 0, $fast.Length)
-              $s.Flush()
-              Start-Sleep -Milliseconds 200
-              $c.Close()
-            } else {
-              $head = 'HTTP/1.1 200 OK' + $nl + 'Content-Length: 110000000' + $nl + $nl
-              $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
-              $s.Write($hb, 0, $hb.Length)
-              $body = New-Object byte[] 13209
-              $s.Write($body, 0, $body.Length)
-              $s.Flush()
-              Start-Sleep -Seconds 1200
-            }
+            $head = 'HTTP/1.1 200 OK' + $nl + 'Content-Length: 262144' + $nl + $nl
+            $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+            $s.Write($hb, 0, $hb.Length)
+            $fast = New-Object byte[] 262144
+            $s.Write($fast, 0, $fast.Length)
+            $s.Flush()
+            Start-Sleep -Milliseconds 100
+            $c.Close()
+          } elseif ($req -match '\.tar\.gz') {
+            $head = 'HTTP/1.1 200 OK' + $nl + 'Content-Length: 110000000' + $nl + $nl
+            $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+            $s.Write($hb, 0, $hb.Length)
+            $body = New-Object byte[] 13209
+            $s.Write($body, 0, $body.Length)
+            $s.Flush()
+            Start-Sleep -Seconds 1200
+          } else {
+            $head = 'HTTP/1.1 404 Not Found' + $nl + 'Content-Length: 0' + $nl + 'Connection: close' + $nl + $nl
+            $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+            $s.Write($hb, 0, $hb.Length)
+            $s.Flush()
+            $c.Close()
+          }
           }
           '@
           Set-Content -LiteralPath $srv -Value $script -Encoding ASCII
