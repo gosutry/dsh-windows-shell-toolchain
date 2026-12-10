@@ -280,3 +280,73 @@ jobs:
           foreach ($f in $left) { Write-Host ('  ' + $f.Name + ' ' + $f.Length + ' bytes') }
           Write-Host ("PROBE-G part_files_left=" + (@($left | Where-Object { $_.Name -like '*.part' })).Count)
           exit 0
+
+  issue8-restart:
+    name: issue8 restart from inside
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1) stand up two processes that carry the DSH name
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $exe = Join-Path $dir 'DeepSeek Harness.exe'
+          Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -Destination $exe -Force
+          $args_ = @('-NoProfile','-Command','Start-Sleep -Seconds 900')
+          $a = Start-Process -FilePath $exe -ArgumentList $args_ -PassThru
+          $b = Start-Process -FilePath $exe -ArgumentList $args_ -PassThru
+          Start-Sleep -Seconds 2
+          $seen = @(Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue)
+          Write-Host ("decoy pids=" + (($seen | ForEach-Object { $_.Id }) -join ',') + " expected=$($a.Id),$($b.Id)")
+          Write-Host ("PROBE-H decoys_seen=" + $seen.Count)
+          exit 0
+
+      - name: 2) run restart-dsh.ps1 from a separate process and watch both decoys
+        shell: powershell
+        run: |
+          $before = @(Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+          Write-Host ("before pids=" + ($before -join ','))
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\restart-dsh.ps1 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { 'ERR: ' + $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host '--- output ---'
+          Write-Host $text
+          Start-Sleep -Seconds 3
+          $after = @(Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+          $survivors = @($before | Where-Object { $after -contains $_ })
+          $new = @($after | Where-Object { $before -notcontains $_ })
+          Write-Host ("PROBE-H exit=" + $code + " before=" + $before.Count + " after=" + $after.Count + " survivors_of_the_callers_siblings=" + $survivors.Count + " new=" + $new.Count)
+          Write-Host ("PROBE-H says_started=" + ($text -match 'started'))
+          Write-Host ("PROBE-H verifies_new_path=" + ($text -match 'PATH.*new|new.*PATH'))
+          exit 0
+
+      - name: 3) does -Restart detach, or does it run the script in the same process
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'restart-root'
+          $home_ = Join-Path $env:RUNNER_TEMP 'restart-home'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $home_ 'profiles\acp') | Out-Null
+          Set-Content -LiteralPath (Join-Path $home_ 'profiles\acp\cordis.patch.yml') -Value '# placeholder' -Encoding ASCII
+          $pidBefore = @(Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -Restart -SkipGit -SkipPath -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { 'ERR: ' + $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host '--- output ---'
+          Write-Host $text
+          $pidAfter = @(Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+          Write-Host ("PROBE-I exit=" + $code + " restart_section=" + ($text -match '=== restart ===') + " done_line=" + ($text -match 'DONE\.'))
+          Write-Host ("PROBE-I siblings_survived=" + (@($pidBefore | Where-Object { $pidAfter -contains $_ })).Count + " new=" + (@($pidAfter | Where-Object { $pidBefore -notcontains $_ })).Count)
+          exit 0
+
+      - name: 4) is there any detach path in the scripts at all
+        shell: powershell
+        run: |
+          $hits = Select-String -Path .\scripts\restart-dsh.ps1, .\scripts\setup-tools.ps1 -Pattern 'schtasks|Win32_Process|CreateProcessAsUser|Detach|Start-Job|Register-ScheduledTask' -SimpleMatch:$false -ErrorAction SilentlyContinue
+          if (-not $hits) { Write-Host 'PROBE-J detach_mechanisms_found=0' } else { foreach ($h in $hits) { Write-Host ('PROBE-J ' + $h.Filename + ':' + $h.LineNumber + ' ' + $h.Line.Trim()) } }
+          $restartCall = Select-String -Path .\scripts\setup-tools.ps1 -Pattern '& \$restartScript'
+          Write-Host ("PROBE-J in_process_call=" + [bool]$restartCall)
+          exit 0
