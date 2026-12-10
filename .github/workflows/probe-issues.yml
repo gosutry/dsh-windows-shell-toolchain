@@ -1,0 +1,191 @@
+name: probe-issues
+
+# Investigation harness for issues #6, #7 and #9. It only READS: every job uses a throw-away
+# -Root and a fake -DshHome under RUNNER_TEMP, and -DryRun / -SkipPath where a write is possible.
+# Nothing here is a fix. The point is to turn the static claims in those issues into measured
+# numbers from a real Windows machine, so a fix can be aimed at the real defect.
+#
+# Trigger: push to probe/** (so it can be exercised without touching main), or manual dispatch.
+
+on:
+  push:
+    branches:
+      - 'probe/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  issue6-offline:
+    name: issue6 offline deadlock
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 0) environment
+        shell: powershell
+        run: |
+          $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
+          $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+          Write-Host "bash = $bash"
+          Write-Host "pwsh = $pwsh"
+          if ($bash) { Write-Host "uname = $((& $bash -c 'uname -s' 2>$null | Select-Object -First 1))" }
+          Write-Host "root default under RUNNER_TEMP, nothing touches the real profile"
+
+      - name: 1) A -Offline with an empty -Root
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'off-a'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $home_ 'profiles\acp') | Out-Null
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -Offline -BashSource sandbox -SkipPs7 -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          foreach ($l in $out) {
+            if ($l -is [System.Management.Automation.ErrorRecord]) { Write-Host ('ERR: ' + $l.Exception.Message) }
+            else { Write-Host ([string]$l) }
+          }
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host "PROBE-A exit=$code"
+          Write-Host ("PROBE-A needs_bash_detected=" + ($text -match 'cannot install bash'))
+          if ($code -eq 2) { Write-Host 'PROBE-A RESULT: fresh machine cannot install offline (exit 2)' }
+          else { Write-Host 'PROBE-A RESULT: unexpected - this job needs review, not a pass' }
+
+      - name: 2) B - place the archives the message asks for, then retry
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'off-a'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome'
+          # Exactly the names the advice line lists: niubash-v*-win-*.tar.gz and PowerShell-*-win-*.zip.
+          Set-Content -LiteralPath (Join-Path $root 'niubash-v1.0.0-win-x64.tar.gz') -Value 'not-a-real-archive' -Encoding ASCII
+          Set-Content -LiteralPath (Join-Path $root 'PowerShell-7.7.0-win-x64.zip') -Value 'not-a-real-archive' -Encoding ASCII
+          Get-ChildItem -LiteralPath $root | ForEach-Object { Write-Host ('placed: ' + $_.Name + ' ' + $_.Length + ' bytes') }
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -Offline -BashSource sandbox -SkipPs7 -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host '--- output ---'
+          Write-Host $text
+          Write-Host "PROBE-B exit=$code"
+          if ($code -eq 2) { Write-Host 'PROBE-B RESULT: archive present but still exit 2 - the archive is never looked at' }
+          else { Write-Host 'PROBE-B RESULT: changed behaviour - rerun the assessment' }
+
+      - name: 3) C - archive plus the .ok stamp the script itself writes
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'off-a'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome'
+          $arc = Join-Path $root 'niubash-v1.0.0-win-x64.tar.gz'
+          $len = (Get-Item -LiteralPath $arc).Length
+          $sha = (Get-FileHash -LiteralPath $arc -Algorithm SHA256).Hash.ToLower()
+          # Same stamp shape Get-Download writes: '<len> <sha256>'.
+          Set-Content -LiteralPath ($arc + '.ok') -Value ([string]$len + ' ' + $sha) -Encoding ASCII
+          Write-Host ('stamp: ' + (Get-Content -LiteralPath ($arc + '.ok') -Raw).Trim())
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -Offline -BashSource sandbox -SkipPs7 -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host "PROBE-C exit=$code"
+          Write-Host ("PROBE-C reuse_branch_visited=" + ($text -match 'archive already verified'))
+          if ($code -eq 2) { Write-Host 'PROBE-C RESULT: even a stamped archive does not reach Get-Download reuse (exit 2)' }
+          else { Write-Host 'PROBE-C RESULT: changed behaviour - rerun the assessment' }
+
+  issue7-profile:
+    name: issue7 profile reject says ok
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1) fake DSH home - two bare-list profiles, one real placeholder
+        shell: powershell
+        run: |
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome7'
+          $bare = @('# managed by hand', '# keep the list', '# nothing yet', '[]') -join [char]13 + [char]10
+          foreach ($p in @('acp', 'bm-verify')) {
+            $d = Join-Path $home_ ('profiles\' + $p)
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $d 'cordis.patch.yml'), $bare + [string][char]13 + [string][char]10)
+          }
+          $d = Join-Path $home_ 'profiles\desktop'
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Set-Content -LiteralPath (Join-Path $d 'cordis.patch.yml') -Value '# placeholder-before-skill' -Encoding ASCII
+          Write-Host '--- acp file ---'
+          Get-Content -LiteralPath (Join-Path $home_ 'profiles\acp\cordis.patch.yml') | ForEach-Object { Write-Host ('  ' + $_) }
+          Get-ChildItem -Path $home_ -Recurse -File | ForEach-Object { Write-Host ($_.FullName + ' ' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.Substring(0,16)) }
+
+      - name: 2) preview with -DryRun -PatchProfile
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'dsh-tools-7'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome7'
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -DryRun -PatchProfile -SkipGit -SkipPs7 -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host '--- output ---'
+          Write-Host $text
+          $rejected = ([regex]::Matches($text, 'rejected, current file left alone')).Count
+          Write-Host "PROBE-D exit=$code rejected=$rejected"
+          Write-Host ("PROBE-D would_patch=" + ([regex]::Matches($text, 'would patch')).Count)
+
+      - name: 3) the real run, profile only
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'dsh-tools-7'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome7'
+          # -SkipPath keeps the runner user PATH untouched; the fake home is the only thing written.
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -PatchProfile -SkipPath -SkipGit -SkipPs7 -Root $root -DshHome $home_ 2>&1
+          $code = $LASTEXITCODE
+          $text = ($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join [char]10
+          Write-Host '--- output ---'
+          Write-Host $text
+          $rejected = ([regex]::Matches($text, 'rejected, current file left alone')).Count
+          $handled = ($text -match 'Profile patch handled')
+          Write-Host "PROBE-E exit=$code rejected=$rejected says_handled=$handled"
+          if ($code -eq 0 -and $rejected -eq 2) { Write-Host 'PROBE-E RESULT: two profiles rejected, exit 0, message says handled' }
+          else { Write-Host 'PROBE-E RESULT: changed behaviour - rerun the assessment' }
+
+      - name: 4) which files actually changed
+        shell: powershell
+        run: |
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome7'
+          Get-ChildItem -Path $home_ -Recurse -File | ForEach-Object {
+            $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.Substring(0,16)
+            Write-Host ($_.FullName + ' ' + $_.Length + ' bytes ' + $h)
+          }
+          foreach ($p in @('acp', 'bm-verify')) {
+            $f = Join-Path $home_ ('profiles\' + $p + '\cordis.patch.yml')
+            $t = Get-Content -LiteralPath $f -Raw
+            Write-Host ("PROBE-F " + $p + " untouched=" + ($t.Trim() -eq ([string[]]@('# managed by hand','# keep the list','# nothing yet','[]') -join [char]13 + [char]10).Trim()))
+          }
+
+  issue9-download:
+    name: issue9 download silence
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 1) a black-holed mirror with a small budget
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'dl-a'
+          $home_ = Join-Path $env:RUNNER_TEMP 'dshhome9'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $home_ 'profiles\acp') | Out-Null
+          # 10.255.255.1 does not route: every dial hangs until its own connect timeout.
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $out = & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-tools.ps1 -BashSource sandbox -SkipPs7 -Root $root -DshHome $home_ -NoAutoMirror -Mirror 'http://10.255.255.1/' -DownloadBudgetSec 30 2>&1
+          $sw.Stop()
+          $code = $LASTEXITCODE
+          $lines = @($out | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { 'ERR: ' + $_.Exception.Message } else { [string]$_ } })
+          Write-Host '--- output ---'
+          foreach ($l in $lines) { Write-Host $l }
+          Write-Host ("PROBE-G exit=" + $code + " elapsed_sec=" + [int]$sw.Elapsed.TotalSeconds + " output_lines=" + $lines.Count)
+          Write-Host ("PROBE-G budget_message=" + (($lines -join [char]10) -match 'download budget of 30s exhausted'))
+          Write-Host '--- what is left in -Root ---'
+          $left = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)
+          if ($left.Count -eq 0) { Write-Host 'nothing' }
+          foreach ($f in $left) { Write-Host ('  ' + $f.Name + ' ' + $f.Length + ' bytes') }
+          $parts = @($left | Where-Object { $_.Name -like '*.part' })
+          Write-Host ("PROBE-G part_files_left=" + $parts.Count)
