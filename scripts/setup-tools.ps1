@@ -963,6 +963,7 @@ function Test-PatchText([string]$Text) {
     if ($ln.Trim() -eq '') { continue }
     if ($ln -match '^#') { continue }
     if ($ln -match '^- ') { continue }
+    if ($ln.Trim() -eq '[]') { continue }
     if ($ln -match '^  ') { continue }
     $problems += ('line ' + $n + ' is not a comment, list item or indented continuation: ' + $ln)
   }
@@ -970,6 +971,7 @@ function Test-PatchText([string]$Text) {
 }
 
 function Invoke-ProfilePatch {
+  $script:PatchRejected = 0
   $homeDir = if ($DshHome) { $DshHome } elseif ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
   $ws = if ($Workspace) { $Workspace } else { (Get-Location).Path }
   if ($ws -match "'") { throw ('workspace path contains a single quote, which this writer cannot quote safely: ' + $ws) }
@@ -1002,10 +1004,14 @@ function Invoke-ProfilePatch {
       if (($i -ge 0) -and (($idx -lt 0) -or ($i -lt $idx))) { $idx = $i }
     }
     $head = if ($idx -ge 0) { $old.Substring(0, $idx) } else { $old }
+    # A bare [] is a legal empty list; leaving it beside the block would mix two
+    # sequence styles in one file.
+    $head = [regex]::Replace($head, '(?m)^\s*\[\]\s*$', '')
     $head = $head.TrimEnd() + [string][char]13 + [string][char]10 + [string][char]13 + [string][char]10
     $new = $head + $block
     $problems = @(Test-PatchText $new)
     if ($problems.Count -gt 0) {
+      $script:PatchRejected++
       Write-Plan ('rejected, current file left alone: ' + $f)
       foreach ($x in $problems) { Write-Plan ('  - ' + $x) }
       continue
@@ -1546,11 +1552,18 @@ if ($Restart) {
 }
 
 Write-Log ''
-if ($PatchProfile) { Write-Log ('DONE. wrote=' + $Wrote + '. Profile patch handled; restart DSH to apply it.') }
+if ($PatchProfile) {
+  if ($script:PatchRejected -gt 0) { Write-Log ('DONE. wrote=' + $Wrote + '. Profile patch: ' + $script:PatchRejected + ' rejected, fix those files and rerun.') }
+  else { Write-Log ('DONE. wrote=' + $Wrote + '. Profile patch handled; restart DSH to apply it.') }
+}
 else { Write-Log ('DONE. wrote=' + $Wrote + '. Next: apply the DSH profile patch (SKILL.md section 7), then restart DSH.') }
 if (-not $Wrote -and $offers.Count -eq 0) { Write-Log 'Nothing needed changing on this machine.' }
 if ($script:Escalated) {
   Write-Log ''
   Write-Log 'exit 3: at least one step needed danger-full-access. Escalate and rerun, do not report success.'
   exit 3
+}
+if ($script:PatchRejected -gt 0) {
+  Write-Log ('exit 1: profile patch rejected for ' + $script:PatchRejected + ' profile(s).')
+  exit 1
 }
