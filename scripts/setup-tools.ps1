@@ -133,7 +133,7 @@ function Test-PathWritable([string]$Path) {
 
 # Node keeps its own TLS stack, so it downloads where Schannel-based tools cannot: that is the
 # case inside the DSH restricted sandbox and on hosts with a broken Schannel credential store.
-function Invoke-NodeDownload([string]$Url, [string]$Dest) {
+function Invoke-NodeDownload([string]$Url, [string]$Dest, [int]$TimeoutSec) {
   $exe = $env:DSH_NODE_EXECUTABLE
   if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return $false }
   if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $false }
@@ -144,9 +144,10 @@ const fs = require("fs");
 const url = process.argv[2];
 const out = process.argv[3];
 let hops = 0;
-// Nothing used to bound this: a stalled TLS read hung the whole script until the caller's
-// timeout killed it. Idle sockets and the overall transfer are both capped now.
-setTimeout(function () { console.error("overall timeout"); process.exit(8); }, 480000).unref();
+// Idle sockets and the overall transfer are both capped; the transfer cap follows the
+// caller's remaining download budget instead of a fixed 480s.
+const budgetMs = parseInt(process.argv[4] || "480", 10) * 1000;
+setTimeout(function () { console.error("overall timeout"); process.exit(8); }, budgetMs).unref();
 function get(u) {
   const req = https.get(u, { headers: { "user-agent": "dsh-setup-tools" }, timeout: 60000 }, function (r) {
     const s = r.statusCode;
@@ -171,7 +172,8 @@ get(url);
   try {
     Set-Content -LiteralPath $js -Value $body -Encoding ASCII -ErrorAction Stop
     $env:ELECTRON_RUN_AS_NODE = '1'
-    $res = Invoke-NativeCapture $exe @($js, $Url, $Dest)
+    $budget = if ($TimeoutSec -gt 0) { $TimeoutSec } else { 480 }
+    $res = Invoke-NativeCapture $exe @($js, $Url, $Dest, [string]$budget)
     return ($res.ExitCode -eq 0 -and (Test-Path -LiteralPath $Dest))
   } catch {
     return $false
@@ -729,9 +731,16 @@ function Get-Download([string]$Url, [string]$Dest, [string]$Sha256, [string[]]$E
     if ($HaveCurl) {
       # -s keeps this quiet; --speed-limit/--speed-time abort a mirror that dies mid-file so the
       # loop rotates to the next source instead of hanging on a dead connection.
-      $res = Invoke-NativeCapture 'curl.exe' @('-s', '-L', '--fail', '--retry', '3', '--retry-delay', '2', '--connect-timeout', '10', '--max-time', '240', '--speed-limit', '4096', '--speed-time', '20', '-o', $part, $u)
+      # The per-attempt cap follows what is left of the budget, so a short budget is honoured.
+      # One attempt per source: the outer loop rotates mirrors, so curl itself does not retry.
+      $remain = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalSeconds)
+      $maxTime = [Math]::Max(5, [Math]::Min(240, $remain))
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      $res = Invoke-NativeCapture 'curl.exe' @('-s', '-L', '--fail', '--connect-timeout', '10', '--max-time', [string]$maxTime, '--speed-limit', '4096', '--speed-time', '10', '-o', $part, $u)
       $done = ($res.ExitCode -eq 0 -and (Test-Path -LiteralPath $part))
-      if (-not $done) { Write-Plan ('curl could not fetch from ' + (Get-Label $m) + ', trying node') }
+      $sw.Stop()
+      $bytesNow = if (Test-Path -LiteralPath $part) { (Get-Item -LiteralPath $part).Length } else { 0 }
+      if (-not $done) { Write-Plan ('curl gave up on ' + (Get-Label $m) + ' after ' + [int]$sw.Elapsed.TotalSeconds + 's, ' + $bytesNow + ' bytes, trying node') }
     }
     # Fallback 1: node's TLS stack - the way through a restricted sandbox, where curl.exe and
     # .NET both fail the Schannel handshake (SEC_E_NO_CREDENTIALS / connection reset).
@@ -740,7 +749,8 @@ function Get-Download([string]$Url, [string]$Dest, [string]$Sha256, [string[]]$E
         throw ('download budget of ' + $DownloadBudgetSec + 's exhausted for ' + (Split-Path -Leaf $Dest) + ' before the node fallback - pass -DownloadBudgetSec N to wait longer, or -Mirror <prefix>')
       }
       if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
-      $done = Invoke-NodeDownload $u $part
+      $nodeBudget = [Math]::Max(10, [int]($deadline - (Get-Date)).TotalSeconds)
+      $done = Invoke-NodeDownload $u $part $nodeBudget
       if ($done) { Write-Plan ('node fetched ' + (Split-Path -Leaf $Dest) + ' via ' + (Get-Label $m)) }
     }
     # Fallback 2: plain .NET, for hosts with no curl and no DSH node executable.
@@ -750,7 +760,7 @@ function Get-Download([string]$Url, [string]$Dest, [string]$Sha256, [string[]]$E
       }
       if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
       try {
-        Invoke-WebRequest -Uri $u -OutFile $part -UseBasicParsing -TimeoutSec 240
+        Invoke-WebRequest -Uri $u -OutFile $part -UseBasicParsing -TimeoutSec ([Math]::Max(10, [int]($deadline - (Get-Date)).TotalSeconds))
         $done = $true
       } catch { $done = $false }
     }
