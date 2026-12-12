@@ -673,12 +673,41 @@ function Resolve-Asset([string]$Repo, [string]$Version, [string]$Pattern) {
   return @{ Version = $ver; Url = $asset.browser_download_url; Name = $asset.name; Digest = $digest }
 }
 
+# Offline installs read the archive from -Root: the file name carries the version, and the
+# .ok sidecar this script writes carries its length and sha256. Nothing is downloaded.
+function Resolve-AssetFromRoot([string]$Pattern) {
+  if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return $null }
+  $cands = @(Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match $Pattern -and $_.Name -notlike '*.part' -and $_.Name -notlike '*.ok' })
+  if ($cands.Count -eq 0) { return $null }
+  $f = $cands | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  $ver = $f.Name
+  $ver = $ver -replace '^[A-Za-z]+-', ''
+  $ver = $ver -replace '-win-.*$', ''
+  $ver = $ver -replace '-(64-bit|arm64|32-bit).*$', ''
+  $digest = $null
+  $okf = $f.FullName + '.ok'
+  if (Test-Path -LiteralPath $okf) {
+    $parts = ((Get-Content -LiteralPath $okf -Raw).Trim() -split '\s+')
+    if ($parts.Count -ge 2) { $digest = $parts[1].ToLower() }
+  }
+  return @{ Version = $ver; Url = ''; Name = $f.Name; Digest = $digest }
+}
+
 function Get-Download([string]$Url, [string]$Dest, [string]$Sha256, [string[]]$ExtraMirror) {
   $ok = $Dest + '.ok'
-  if ((Test-Path -LiteralPath $Dest) -and (Test-Path -LiteralPath $ok)) {
-    $stamp = (Get-Content -LiteralPath $ok -Raw).Trim()
-    if (-not $Sha256 -or $stamp -match [regex]::Escape($Sha256)) {
-      Write-Plan ('reuse ' + (Split-Path -Leaf $Dest) + ' (archive already verified)')
+  if (Test-Path -LiteralPath $Dest) {
+    if (Test-Path -LiteralPath $ok) {
+      $stamp = (Get-Content -LiteralPath $ok -Raw).Trim()
+      if (-not $Sha256 -or $stamp -match [regex]::Escape($Sha256)) {
+        Write-Plan ('reuse ' + (Split-Path -Leaf $Dest) + ' (archive already verified)')
+        return
+      }
+    } elseif ($Offline) {
+      $len = (Get-Item -LiteralPath $Dest).Length
+      $got = Get-Sha256 $Dest
+      Set-Content -LiteralPath $ok -Value ([string]$len + ' ' + [string]$got) -Encoding ASCII
+      Write-Plan ('reuse ' + (Split-Path -Leaf $Dest) + ' (offline: pre-placed archive accepted)')
       return
     }
   }
@@ -1241,7 +1270,18 @@ if (-not $Offline) {
     if ($psAsset) { Write-Log ('  pwsh latest: ' + $psAsset.Version) } else { Write-Log '  pwsh latest: unknown (network unavailable)' }
   }
 } else {
-  Write-Log '  skipped (offline)'
+  if (-not $SkipGit) {
+    $bashAsset = Resolve-AssetFromRoot $bashProvider.AssetPattern
+    if ($bashAsset) { Write-Log ('  bash: ' + $bashAsset.Version + ' from ' + $bashAsset.Name) }
+    else { Write-Log ('  bash: no archive under ' + $Root) }
+  }
+  if (-not $SkipPs7) {
+    $psTag = if ($arch -eq 'x86') { 'x86' } else { $arch }
+    $psPat = 'PowerShell-[\d.]+-win-' + $psTag + '\.zip$'
+    $psAsset = Resolve-AssetFromRoot $psPat
+    if ($psAsset) { Write-Log ('  pwsh: ' + $psAsset.Version + ' from ' + $psAsset.Name) }
+    else { Write-Log ('  pwsh: no archive under ' + $Root) }
+  }
 }
 
 # Decide -------------------------------------------------------------------
@@ -1281,7 +1321,7 @@ if ($needPs7 -and -not $psAsset) { $resolveFail += 'pwsh' }
 if ($resolveFail.Count -gt 0) {
   Write-Log ('  cannot install ' + ($resolveFail -join '+') + ': upstream release could not be resolved')
   if ($Offline) {
-    Write-Log ('  -Offline was requested: place the bash archive (niubash-v*-win-*.tar.gz) and PowerShell-*-win-*.zip under ' + $Root + ' and retry.')
+    Write-Log ('  -Offline: no archive under ' + $Root + ' for ' + ($resolveFail -join '+') + '; put the file there and retry.')
     Write-Log ''
     Write-Log 'stopped (offline mode): nothing downloaded, nothing written.'
     exit 2
